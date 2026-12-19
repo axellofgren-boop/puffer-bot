@@ -1,0 +1,12 @@
+{
+  // GitHub Codespaces setup for the Puffer bot. Node.js only, no packages to install.
+  "name": "Puffer bot",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "forwardPorts": [8787],
+  "portsAttributes": { "8787": { "label": "Puffer bot page", "onAutoForward": "silent" } },
+  "postCreateCommand": "[ -f .env ] || cp .env.example .env",
+  "customizations": { "codespaces": { "openFiles": ["README.md", ".env"] } },
+  "secrets": {
+    "GROQ_API_KEY": { "description": "Your free API key from console.groq.com/keys" }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "puffer-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Reads the Puffer Party question from a shared screen and lists answers, using Groq's free image model.",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
