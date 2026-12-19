@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Puffer bot</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Nunito:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#061a2b;--panel:#0b2a44;--ink:#eef6ff;--soft:#a9c8e2;--sun:#ffc93c;--coral:#ff6b5e;--line:#1d4466}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Nunito,system-ui,sans-serif}
+main{max-width:1200px;margin:0 auto;padding:16px;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:16px}
+@media(max-width:800px){main{grid-template-columns:minmax(0,1fr)}}
+h1{font:700 30px/1.05 Fredoka,sans-serif;margin:0 0 4px}
+.top{grid-column:1/-1;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.top p{margin:0;color:var(--soft);flex:1 1 300px}
+input{font:inherit;padding:10px 12px;border-radius:10px;border:2px solid var(--line);background:var(--panel);color:var(--ink)}
+button{font:600 16px Fredoka,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:0;background:var(--sun);color:#10243a;cursor:pointer}
+button.ghost{background:transparent;color:var(--soft);border:2px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+#stage{position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:200px;cursor:crosshair;user-select:none}
+#stage video{width:100%;display:block}
+#box{position:absolute;border:3px solid var(--sun);background:rgba(255,201,60,.12);pointer-events:none;display:none}
+#hint{position:absolute;inset:0;display:grid;place-items:center;color:var(--soft);text-align:center;padding:20px}
+.panel{background:var(--panel);border-radius:12px;padding:14px}
+#q{font:600 20px/1.25 Fredoka,sans-serif;margin:0 0 8px;min-height:1.25em}
+#status{color:var(--soft);font-size:14px;min-height:1.4em}
+#list{list-style:none;padding:0;margin:10px 0 0;display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:6px}
+#list button{width:100%;display:flex;justify-content:space-between;gap:6px;background:var(--bg);color:var(--ink);border:2px solid var(--line);font:600 15px Nunito,sans-serif;padding:6px 10px;text-align:left}
+#list button:hover{border-color:var(--sun)}
+.r{flex:none;font:600 12px Fredoka,sans-serif;padding:1px 7px;border-radius:99px;background:var(--line);color:var(--soft)}
+.r4,.r5{background:var(--sun);color:#10243a}
+#list li.done button{opacity:.35;text-decoration:line-through;border-style:dashed}
+#used{width:100%;margin-top:10px}
+small{color:var(--soft)}
+.err{color:var(--coral)}
+</style>
+</head>
+<body>
+<main>
+<div class="top">
+  <div><h1>Puffer bot</h1></div>
+  <p>1. Paste your Anthropic API key. 2. Share the Krillion tab. 3. Drag a box around the question. Answers update when the question changes.</p>
+  <input id="key" type="password" placeholder="sk-ant-..." autocomplete="off" aria-label="Anthropic API key" size="22">
+  <button id="share">Share screen</button>
+  <button id="ask" class="ghost">Read now</button>
+</div>
+<div>
+  <div id="stage"><video id="v" autoplay muted playsinline></video><div id="box"></div><div id="hint">Click "Share screen" and pick the Krillion tab.</div></div>
+  <small>Drag on the picture to mark where the question is. Only that box is sent to Claude.</small>
+</div>
+<div class="panel">
+  <p id="q"></p>
+  <div id="status" aria-live="polite"></div>
+  <ul id="list"></ul>
+  <input id="used" placeholder="Someone used it? Type + Enter to cross off" autocomplete="off" aria-label="Answer already used">
+</div>
+</main>
+<script type="module">
+import Anthropic from "https://esm.sh/@anthropic-ai/sdk@0.71.0";
+
+const $ = id => document.getElementById(id);
+const norm = s => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+const v = $("v"), stage = $("stage"), boxEl = $("box");
+let crop = null;            // {x,y,w,h} as fractions of the video
+let lastSig = null, pendingSig = null, busy = false, abort = null;
+let question = "", items = [], done = new Set();
+
+try { $("key").value = localStorage.getItem("pb-key") || ""; } catch {}
+$("key").addEventListener("change", () => { try { localStorage.setItem("pb-key", $("key").value.trim()); } catch {} });
+
+// --- screen share ---
+$("share").addEventListener("click", async () => {
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
+    v.srcObject = s;
+    $("hint").textContent = "Now drag a box around the question.";
+    s.getVideoTracks()[0].addEventListener("ended", () => { $("hint").style.display = ""; $("hint").textContent = "Sharing stopped."; });
+  } catch (e) { setStatus("Screen share was cancelled or blocked.", true); }
+});
+
+// --- drag to select the question area ---
+let start = null;
+stage.addEventListener("pointerdown", e => {
+  if (!v.srcObject) return;
+  const r = v.getBoundingClientRect();
+  start = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener("pointermove", e => {
+  if (!start) return;
+  const r = v.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+  crop = { x: Math.min(start.x, x), y: Math.min(start.y, y), w: Math.abs(x - start.x), h: Math.abs(y - start.y) };
+  drawBox();
+});
+stage.addEventListener("pointerup", () => {
+  start = null;
+  if (crop && crop.w > 0.02 && crop.h > 0.01) { $("hint").style.display = "none"; lastSig = null; try { localStorage.setItem("pb-crop", JSON.stringify(crop)); } catch {} }
+});
+function drawBox() {
+  if (!crop) { boxEl.style.display = "none"; return; }
+  Object.assign(boxEl.style, { display: "block", left: crop.x * 100 + "%", top: crop.y * 100 + "%", width: crop.w * 100 + "%", height: crop.h * 100 + "%" });
+}
+try { crop = JSON.parse(localStorage.getItem("pb-crop") || "null"); drawBox(); } catch {}
+
+// --- grab the cropped region ---
+const can = document.createElement("canvas"), ctx = can.getContext("2d", { willReadFrequently: true });
+function grab() {
+  if (!v.videoWidth || !crop) return null;
+  const sx = crop.x * v.videoWidth, sy = crop.y * v.videoHeight, sw = crop.w * v.videoWidth, sh = crop.h * v.videoHeight;
+  const scale = Math.min(1, 1200 / sw);
+  can.width = Math.max(1, Math.round(sw * scale)); can.height = Math.max(1, Math.round(sh * scale));
+  ctx.drawImage(v, sx, sy, sw, sh, 0, 0, can.width, can.height);
+  return can;
+}
+// small grayscale fingerprint to notice when the question changes
+function signature(c) {
+  const t = document.createElement("canvas"); t.width = 48; t.height = 12;
+  const tc = t.getContext("2d", { willReadFrequently: true }); tc.drawImage(c, 0, 0, 48, 12);
+  const d = tc.getImageData(0, 0, 48, 12).data, out = new Uint8Array(48 * 12);
+  for (let i = 0; i < out.length; i++) out[i] = (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  return out;
+}
+const diff = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
+
+// Check every 700 ms; ask Claude once the box has changed and then held still for one tick.
+setInterval(() => {
+  const c = grab(); if (!c || busy) return;
+  const sig = signature(c);
+  if (lastSig && diff(sig, lastSig) < 6) { pendingSig = null; return; }
+  if (pendingSig && diff(sig, pendingSig) < 4) { lastSig = sig; pendingSig = null; ask(c); }
+  else pendingSig = sig;
+}, 700);
+$("ask").addEventListener("click", () => { const c = grab(); if (c) { lastSig = signature(c); ask(c); } else setStatus("Share your screen and mark the question first.", true); });
+
+// --- ask Claude ---
+const PROMPT = `The image is the question area of a live category party game. Players must type a valid answer to the question; rarer valid answers score better; answers can't repeat.
+First line: "Q: " followed by the question exactly as shown. If no question is visible, output only "Q: none".
+Then list 30 correct, real answers, RAREST definitely-correct answers first, common ones last, using each answer's most standard name.
+One per line in the form: answer | rarity  (rarity 1-5, 5 = very obscure, 1 = the first thing everyone says). No other text.`;
+
+async function ask(c) {
+  const key = $("key").value.trim();
+  if (!key) { setStatus("Paste your Anthropic API key first.", true); return; }
+  busy = true; abort?.abort(); abort = new AbortController();
+  setStatus("Reading the question\u2026");
+  const data = c.toDataURL("image/png").split(",")[1];
+  const client = new Anthropic({ apiKey: key, dangerouslyAllowBrowser: true }); // key stays in this browser; requests go straight to api.anthropic.com
+  let text = "", newQ = null, base = [];
+  try {
+    const stream = client.beta.messages.stream({
+      model: "claude-opus-5-5",
+      max_tokens: 4000,
+      output_config: { effort: "low" },
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      messages: [{ role: "user", content: [
+        { type: "image", source: { type: "base64", media_type: "image/png", data } },
+        { type: "text", text: PROMPT },
+      ]}],
+    }, { signal: abort.signal });
+    stream.on("text", delta => {
+      text += delta;
+      if (newQ === null) {
+        const m = text.match(/^\s*Q:\s*(.+)\n/);
+        if (!m) return;
+        newQ = m[1].trim();
+        if (/^none$/i.test(newQ)) { setStatus("No question visible."); return; }
+        if (norm(newQ) !== norm(question)) { question = newQ; items = []; done = new Set(); }
+        base = items.slice();
+        $("q").textContent = question;
+      }
+      if (/^none$/i.test(newQ)) return;
+      items = base.concat(parse(text, base));
+      setStatus(`${items.length} answers\u2026`); draw();
+    });
+    const msg = await stream.finalMessage();
+    if (msg.stop_reason === "refusal") setStatus("Claude declined this one. Try \u201cRead now\u201d again.", true);
+    else if (newQ && !/^none$/i.test(newQ)) setStatus(`${items.length} answers. Tap one to copy it.`);
+  } catch (e) {
+    if (e?.name === "AbortError" || e?.constructor?.name === "APIUserAbortError") return;
+    const s = e?.status;
+    setStatus(s === 401 ? "That API key was rejected." : s === 429 ? "Rate limited. Wait a few seconds." : `Error: ${e?.message || e}`, true);
+  } finally { busy = false; }
+}
+
+function parse(t, base) {
+  const seen = new Set(base.map(x => norm(x.a))), out = [];
+  for (const line of t.split("\n").slice(1)) {
+    const m = line.match(/^\s*[-*\d.)]*\s*(.+?)\s*\|\s*([1-5])\s*$/);
+    if (!m) continue;
+    const k = norm(m[1]); if (!k || seen.has(k)) continue;
+    seen.add(k); out.push({ a: m[1], r: +m[2] });
+  }
+  return out;
+}
+
+function draw() {
+  const list = [...items].sort((a, b) => (done.has(norm(a.a)) - done.has(norm(b.a))) || (b.r - a.r));
+  $("list").innerHTML = list.map(x => `<li class="${done.has(norm(x.a)) ? "done" : ""}"><button type="button" data-a="${esc(x.a)}"><span>${esc(x.a)}</span><span class="r r${x.r}">${x.r}</span></button></li>`).join("");
+}
+function setStatus(t, bad) { $("status").textContent = t; $("status").className = bad ? "err" : ""; }
+
+$("list").addEventListener("click", e => {
+  const b = e.target.closest("button[data-a]"); if (!b) return;
+  navigator.clipboard?.writeText(b.dataset.a).catch(() => {});
+  done.add(norm(b.dataset.a)); draw(); setStatus(`Copied \u201c${b.dataset.a}\u201d`);
+});
+$("used").addEventListener("keydown", e => {
+  if (e.key !== "Enter") return;
+  e.preventDefault(); const k = norm(e.target.value); if (k) { done.add(k); draw(); } e.target.value = "";
+});
+</script>
+</body>
+</html>
